@@ -4,6 +4,7 @@ import androidx.paging.PagingState
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
+import eu.kanade.tachiyomi.source.model.SManga
 import mihon.domain.manga.model.toDomainManga
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.domain.manga.interactor.NetworkToLocalManga
@@ -47,13 +48,34 @@ abstract class BaseSourcePagingSource(
         val page = params.key ?: 1
 
         return try {
-            val mangasPage = withIOContext {
-                requestNextPage(page.toInt())
-                    .takeIf { it.mangas.isNotEmpty() }
-                    ?: throw NoResultsException()
+            val (remoteManga, nextKey) = withIOContext {
+                var currentPage = page.toInt()
+                val requestedLoadSize = params.loadSize.coerceAtLeast(1)
+                val mangas = mutableListOf<SManga>()
+                var nextPageKey: Long? = null
+
+                do {
+                    val mangasPage = requestNextPage(currentPage)
+
+                    if (mangasPage.mangas.isEmpty() && mangas.isEmpty()) {
+                        throw NoResultsException()
+                    }
+
+                    mangas += mangasPage.mangas
+
+                    nextPageKey = if (mangasPage.hasNextPage) {
+                        (currentPage + 1).toLong()
+                    } else {
+                        null
+                    }
+
+                    currentPage++
+                } while (nextPageKey != null && mangas.size < requestedLoadSize)
+
+                mangas to nextPageKey
             }
 
-            val manga = mangasPage.mangas
+            val manga = remoteManga
                 .map { it.toDomainManga(source.id) }
                 .filter { seenManga.add(it.url) }
                 .let { networkToLocalManga(it) }
@@ -61,7 +83,7 @@ abstract class BaseSourcePagingSource(
             LoadResult.Page(
                 data = manga,
                 prevKey = null,
-                nextKey = if (mangasPage.hasNextPage) page + 1 else null,
+                nextKey = nextKey,
             )
         } catch (e: Exception) {
             LoadResult.Error(e)

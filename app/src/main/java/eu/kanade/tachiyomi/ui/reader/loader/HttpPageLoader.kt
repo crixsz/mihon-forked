@@ -24,6 +24,7 @@ import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.math.min
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Loader used to load chapters from an online source.
@@ -41,22 +42,34 @@ internal class HttpPageLoader(
      */
     private val queue = PriorityBlockingQueue<PriorityPage>()
 
-    private val preloadSize = 4
+    private val preloadSize = 10
+    private val workerCount = 3
+    private val inFlightPages = ConcurrentHashMap.newKeySet<ReaderPage>()
 
     init {
-        scope.launchIO {
-            flow {
-                while (true) {
-                    emit(runInterruptible { queue.take() })
+        repeat(workerCount) {
+            scope.launchIO {
+                flow {
+                    while (true) {
+                        emit(runInterruptible { queue.take() })
+                    }
                 }
+                    .collect {
+                        val page = it.page
+                        if (page.status != Page.State.Queue || !inFlightPages.add(page)) {
+                            return@collect
+                        }
+
+                        try {
+                            internalLoadPage(
+                                page = page,
+                                force = it.priority == PriorityPage.RETRY,
+                            )
+                        } finally {
+                            inFlightPages.remove(page)
+                        }
+                    }
             }
-                .filter { it.page.status == Page.State.Queue }
-                .collect {
-                    internalLoadPage(
-                        page = it.page,
-                        force = it.priority == PriorityPage.RETRY,
-                    )
-                }
         }
     }
 
